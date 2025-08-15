@@ -29,6 +29,7 @@ class GATLayer(nn.Module):
         self.leaky_relu = nn.LeakyReLU(self.negative_slope)
 
     def forward(self, h, edge_index):
+        N = h.size(0)  # Number of nodes
         # h.shape = [#nodes, in_features]
         Wh = self.W(h) # [#nodes, in_features] @ [in_features, out_features * heads] = [#nodes, out_features * heads]
         Wh = Wh.view(-1, self.heads, self.out_features) # [#nodes, heads, out_features]
@@ -36,7 +37,7 @@ class GATLayer(nn.Module):
         src, dst = edge_index # edge_index.shape = [2, E]
         Wh_src, Wh_dst = Wh[src], Wh[dst] # both are: [E, heads, out_features]
         
-        Wh_cat = torch.cat([Wh_src, Wh_dst], dim=-1) # [E, heads, 2 * out_features]
+        Wh_cat = torch.cat([Wh_dst, Wh_src], dim=-1) # [E, heads, 2 * out_features]
         Wh_cat_permuted = Wh_cat.permute(1, 0, 2) # [heads, E, 2 * out_features]
         
         # Wh_cat_permuted @ a => [heads, E, 2 * out_features] @ [heads, 2*out_features, 1]
@@ -45,7 +46,16 @@ class GATLayer(nn.Module):
         e = e.permute(1, 0, 2).squeeze(-1) # [E, heads]
         e = self.leaky_relu(e)
         
-        alpha = F.softmax(e, dim=0)
+                # Normalize per target node (Math: α_ij = softmax(e_ij) over j ∈ N(i))
+        max_e = torch.zeros(N, self.heads, device=e.device)  # [N, K]
+        max_e = max_e.scatter_reduce(0, dst.unsqueeze(-1).expand(-1, self.heads), e, reduce='amax')  # [N, K]
+        e = e - max_e[dst]  # [E, K] (subtract max per target for stability)
+        exp_e = e.exp()  # [E, K]
+
+        # Sum of exp(e_ij) per target node
+        sum_exp_e = torch.zeros(N, self.heads, device=e.device)  # [N, K]
+        sum_exp_e = sum_exp_e.scatter_add(0, dst.unsqueeze(-1).expand(-1, self.heads), exp_e)  # [N, K]
+        alpha = exp_e / (sum_exp_e[dst] + 1e-16)  # [E, K] (Math: α_ij)
         alpha = self.drop_out(alpha)
         
         out = torch.zeros_like(Wh)
@@ -63,10 +73,10 @@ class GATLayer(nn.Module):
         return out
     
 class GAT(nn.Module):
-    def __init__(self, dim_in, dim_h, dim_out, heads):
+    def __init__(self, dim_in, dim_h, dim_out, heads=8):
         super(GAT, self).__init__()
         self. gat1 = GATLayer(dim_in, dim_h, heads, concat=True)
-        self. gat2 = GATLayer(dim_h * heads, dim_out, heads, concat=False)
+        self. gat2 = GATLayer(dim_h * heads, dim_out, 1, concat=False)
 
     def forward(self, x, edge_index):
         h = F.dropout(x, p=0.6, training=self.training)
